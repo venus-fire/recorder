@@ -9,7 +9,7 @@ It was built for one machine and one person. It is published because the design 
 ## The flow
 
 ```
-plug in
+plug in, or drop a file in a watched folder
   │
   ├─ copy ──────── hash, stage, atomic move into ~/Recordings, then unmount
   │
@@ -27,6 +27,27 @@ plug in
 ```
 
 Every phase stamps its own column in a SQLite database keyed by the sha256 of each recording, so re-plugging only redoes unfinished work, and a crash or an OOM kill costs at most the file in flight. Nothing is ever deleted from the recorder until its transcript is on disk and the local copy still hashes to what was recorded.
+
+## Drop folders
+
+A phone, another computer, or a browser all produce an audio file, so the pipeline can start from a folder as well as from the card. Point `inbox_dirs` at one or more folders and anything dropped at the top level of one of them is treated exactly like a recording that arrived on the card.
+
+```toml
+inbox_dirs = ["~/Recordings/inbox", "~/Documents/INBOX"]
+```
+
+What happens to a dropped file:
+
+1. The watcher notices it on the next poll, but waits until the file stops changing (`inbox_stable_seconds`, default 5), so a copy or a sync in progress is never read half-written.
+2. The bytes are copied into `audio_dir` under a name built from the recording time and the original filename, `261111_113708_new-recording-12.mp3`. The recording time comes from a date in the filename, then from the container's `creation_time` tag, then from the file's mtime, in that order.
+3. The source file is removed from the folder. An empty drop folder is the receipt that everything in it was handled. Where the folder is a Syncthing folder the delete propagates to the other devices, which is the intent: the copy in the folder is a delivery, the original recording stays in the phone's recorder app.
+4. Everything downstream is the card path: transcribe, summarize, action items, vault maintenance, message.
+
+Two files never disappear without a trace. A file whose bytes are already in the database is moved to `inbox_parking_dir` (`~/Recordings/parked`) as a duplicate. A file that fails to copy and verify three times is moved there too, with the reason in the log. A file with no speech in it still produces a database row and stays in `~/Recordings`, as it does from the card.
+
+The folders are checked only at their top level. A subfolder is a place someone made on purpose, and a Syncthing archive directory must never be swept.
+
+`recorder inbox` runs just this phase, and `recorder status` lists what is waiting in each folder.
 
 ## Requirements
 

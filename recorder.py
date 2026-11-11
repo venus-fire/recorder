@@ -108,6 +108,29 @@ DEFAULTS: dict = {
     "ffprobe": "",
     "min_speech_seconds": 2.0,
     "log_max_bytes": 2_000_000,
+
+    # --- drop folders ----------------------------------------------------------
+    # Any audio dropped at the top level of one of these folders is picked up by
+    # the same pipeline as the recorder card: copied into audio_dir under a
+    # timestamped name, transcribed, summarized, and its action items filed.
+    # The source file is then removed from the folder, so an empty folder means
+    # everything in it was handled.
+    #   ~/Recordings/inbox   local drop: any file manager, scp, USB, KDE Connect
+    #   ~/Documents/INBOX    already synced to her phone by Syncthing, so a
+    #                        recording dragged there on the phone arrives here
+    "inbox_dirs": ["~/Recordings/inbox", "~/Documents/INBOX"],
+    # Containers a phone or a browser is likely to produce. Everything here is
+    # decoded by ffmpeg, so a format it cannot read fails loudly instead of
+    # being half-read.
+    "inbox_suffixes": [".mp3", ".wav", ".m4a", ".mp4", ".aac", ".ogg", ".oga",
+                       ".opus", ".flac", ".amr", ".3gp", ".wma", ".webm",
+                       ".aif", ".aiff", ".caf"],
+    # A file whose mtime is younger than this is still being written (copy, sync,
+    # browser download) and is left alone until the next pass.
+    "inbox_stable_seconds": 5.0,
+    # Where a duplicate (same bytes already ingested) or a file that failed the
+    # copy three times is parked, outside every inbox so it cannot loop.
+    "inbox_parking_dir": "~/Recordings/parked",
     # Inline tags written into each note body. The vault's smart-autocorrect
     # plugin (syncFrontmatterTags) rebuilds the frontmatter `tags` field from
     # these, so they must be present or the field gets deleted.
@@ -172,8 +195,10 @@ def load_config() -> dict:
     if CONFIG_FILE.exists():
         with CONFIG_FILE.open("rb") as fh:
             cfg.update(tomllib.load(fh))
-    for key in ("audio_dir", "vault", "model", "fireworks_env_file"):
+    for key in ("audio_dir", "vault", "model", "fireworks_env_file", "inbox_parking_dir"):
         cfg[key] = str(Path(os.path.expanduser(str(cfg[key]))))
+    cfg["inbox_dirs"] = [str(Path(os.path.expanduser(str(d))))
+                         for d in (cfg.get("inbox_dirs") or []) if str(d).strip()]
     return cfg
 
 
@@ -298,6 +323,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     todo_added    TEXT,
     no_speech_at  TEXT,
     deleted_at    TEXT,
+    source        TEXT,
     error         TEXT
 );
 """
@@ -310,7 +336,7 @@ def db() -> sqlite3.Connection:
     conn.execute(SCHEMA)
     # Migrate older databases that predate a column.
     have = {row[1] for row in conn.execute("PRAGMA table_info(recordings)")}
-    for column in ("transcript", "todo_at", "todo_added", "no_speech_at"):
+    for column in ("transcript", "todo_at", "todo_added", "no_speech_at", "source"):
         if column not in have:
             conn.execute(f"ALTER TABLE recordings ADD COLUMN {column} TEXT")
     return conn
@@ -382,11 +408,12 @@ def unmount_device(dev: Path) -> bool:
 
 
 def collect_recordings(root: Path) -> list[Path]:
+    suffixes = tuple(s.lower() for s in CFG["inbox_suffixes"])
     found = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if path.suffix.lower() not in (".mp3", ".wav", ".m4a"):
+        if path.suffix.lower() not in suffixes:
             continue
         if any(part.lower() in SKIP_DIRS for part in path.relative_to(root).parts[:-1]):
             continue
@@ -492,6 +519,203 @@ def recorded_date_from_name(name: str) -> str | None:
         return None
     yy, mm, dd = m.groups()
     return f"20{yy}-{mm}-{dd}"
+
+
+# --------------------------------------------------------------------------
+# phase 1b: drop folders
+# --------------------------------------------------------------------------
+#
+# The recorder card is one source. A phone, a laptop, a browser download and a
+# file sent over any chat all end up as an audio file in a folder, so the same
+# pipeline can start there instead. Differences from the card path, all of them
+# on purpose:
+#
+#   * the file leaves the folder instead of staying on a device. An empty drop
+#     folder is the receipt that it was handled. In a Syncthing folder that
+#     delete propagates back to the phone, which is wanted: the drop copy is a
+#     delivery, the original still sits in the phone's own recorder app.
+#   * the archive name is built from the recording time, because a phone names
+#     files "Voice 012.m4a" and two of those would collide.
+#   * a no-speech file is still parked, not deleted, so nothing a human dropped
+#     disappears without a trace.
+
+INBOX_ATTEMPTS: dict[str, int] = {}
+INBOX_MAX_ATTEMPTS = 3
+
+
+def slug(text: str, limit: int = 32) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return cleaned[:limit].strip("-") or "recording"
+
+
+def recorded_datetime(path: Path) -> datetime:
+    """Best guess at when this audio was recorded, not when it was copied.
+
+    Order matters. A filename that carries a date is the strongest evidence
+    because phone recorders write it and the copy step preserves it. Container
+    metadata (creation_time) survives a phone's own recorder too. mtime is the
+    last resort and is really "when it landed here", which is close enough for
+    a note's date when nothing better exists.
+    """
+    name = path.stem
+    patterns = [
+        # 2026-11-11 14:30:05 or 20261111_143005
+        r"(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})[ _Tt.-]*(?:at[ _-])?(\d{2})?[-_.:]?(\d{2})?[-_.:]?(\d{2})?",
+        # Olympus YYMMDD_HHMM
+        r"\b(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})?\b",
+    ]
+    for index, pattern in enumerate(patterns):
+        m = re.search(pattern, name)
+        if not m:
+            continue
+        y, mo, d, hh, mm, ss = (m.group(i) for i in range(1, 7))
+        year = int(y) + (2000 if index == 1 else 0)
+        try:
+            return datetime(year, int(mo), int(d), int(hh or 0), int(mm or 0), int(ss or 0))
+        except ValueError:
+            continue
+
+    res = subprocess.run(
+        [FFPROBE, "-v", "error", "-show_entries", "format_tags=creation_time",
+         "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, text=True,
+    )
+    stamp = res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
+    if stamp:
+        try:
+            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            return parsed.astimezone().replace(tzinfo=None)
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return datetime.now()
+
+
+def inbox_candidates() -> list[Path]:
+    """Audio sitting in a drop folder, ready to be read.
+
+    Top level only: a subfolder is a place a human made on purpose, and a
+    Syncthing archive folder must never be swept. Dotfiles are skipped, which
+    is what keeps a half-written Syncthing temp file from being hashed.
+    """
+    suffixes = tuple(s.lower() for s in CFG["inbox_suffixes"])
+    now = time.time()
+    found: list[Path] = []
+    for raw in CFG["inbox_dirs"]:
+        folder = Path(raw)
+        if not folder.is_dir():
+            continue
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError as exc:
+            log(f"inbox: cannot read {folder}: {exc}")
+            continue
+        for path in entries:
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            if path.suffix.lower() not in suffixes:
+                continue
+            try:
+                age = now - path.stat().st_mtime
+            except OSError:
+                continue
+            if age < CFG["inbox_stable_seconds"]:
+                continue
+            found.append(path)
+    return found
+
+
+def park(path: Path, reason: str) -> None:
+    """Move a file out of every inbox so it cannot be retried forever."""
+    parking = Path(CFG["inbox_parking_dir"])
+    parking.mkdir(parents=True, exist_ok=True)
+    target = parking / path.name
+    n = 2
+    while target.exists():
+        target = parking / f"{path.stem}_{n}{path.suffix}"
+        n += 1
+    try:
+        shutil.move(str(path), str(target))
+        log(f"inbox: parked {path.name} at {target} ({reason})")
+    except OSError as exc:
+        log(f"inbox: could not park {path.name}: {exc}")
+
+
+def inbox_phase() -> list[sqlite3.Row]:
+    audio_dir = Path(CFG["audio_dir"])
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    STAGING.mkdir(parents=True, exist_ok=True)
+    conn = db()
+    new_rows: list[sqlite3.Row] = []
+
+    for src in inbox_candidates():
+        digest = sha256_of(src)
+        if conn.execute("SELECT 1 FROM recordings WHERE sha256=?", (digest,)).fetchone():
+            log(f"inbox: {src.name} is already ingested")
+            park(src, "duplicate")
+            continue
+
+        when = recorded_datetime(src)
+        stem = f"{when:%y%m%d_%H%M%S}_{slug(src.stem)}"
+        suffix = src.suffix.lower()
+        target = audio_dir / f"{stem}{suffix}"
+        n = 2
+        while target.exists():
+            target = audio_dir / f"{stem}_{n}{suffix}"
+            n += 1
+
+        staged = STAGING / (target.name + ".part")
+        shutil.copy2(src, staged)
+        if sha256_of(staged) != digest:
+            staged.unlink(missing_ok=True)
+            attempts = INBOX_ATTEMPTS.get(str(src), 0) + 1
+            INBOX_ATTEMPTS[str(src)] = attempts
+            log(f"inbox: HASH MISMATCH for {src.name}, attempt {attempts}")
+            if attempts >= INBOX_MAX_ATTEMPTS:
+                park(src, "copy never verified")
+            continue
+        os.replace(staged, target)
+
+        duration = probe_duration(target)
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        conn.execute(
+            """INSERT INTO recordings
+               (sha256, name, rel_path, size, duration, recorded_date, copied_at,
+                audio_path, deleted_at, source)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (digest, target.name, str(src), src.stat().st_size, duration,
+             when.strftime("%Y-%m-%d"), now, str(target), now,
+             f"inbox: {src.parent}"),
+        )
+        conn.commit()
+        INBOX_ATTEMPTS.pop(str(src), None)
+        # Nothing is left on a card to clear, so the row is already "deleted"
+        # for the purposes of the delete phase and the unplug signal.
+        try:
+            src.unlink()
+        except OSError as exc:
+            log(f"inbox: ingested {src.name} -> {target} but could not remove "
+                f"the original: {exc}")
+        log(f"inbox: {src.name} -> {target} ({duration:.1f}s)" if duration
+            else f"inbox: {src.name} -> {target}")
+        new_rows.append(conn.execute(
+            "SELECT * FROM recordings WHERE sha256=?", (digest,)).fetchone())
+
+    return new_rows
+
+
+def row_source_label(row) -> str:
+    try:
+        source = row["source"]
+    except (IndexError, KeyError):
+        source = None
+    if not source or source == "device":
+        return "Olympus WS-852 voice recorder"
+    if source.startswith("inbox: "):
+        return f"audio dropped in {source[len('inbox: '):]}"
+    return source
 
 
 # --------------------------------------------------------------------------
@@ -658,7 +882,7 @@ def write_raw_note(row, result: dict, body: str) -> Path:
             duration=dur,
             language=result["language"],
             resource=f"file://{row['audio_path']}",
-            sources=[f"Olympus WS-852 voice recorder • {row['name']}"],
+            sources=[f"{row_source_label(row)} • {row['name']}"],
         ),
         "",
         f"# {title}",
@@ -1921,7 +2145,8 @@ def ingest_pass() -> None:
 
     started = time.time()
     log("=== ingest pass start ===")
-    new_rows = copy_phase()
+    new_rows = inbox_phase()
+    new_rows += copy_phase()
     transcribed = transcribe_phase()
     summarized = summarize_phase()
     todo_added = todo_phase()
@@ -1956,18 +2181,30 @@ def ingest_pass() -> None:
 
 
 def watch_loop() -> None:
-    log(f"watch: starting, polling every {CFG['poll_seconds']}s for {CFG['device_label']}")
+    folders = ", ".join(CFG["inbox_dirs"]) or "none"
+    log(f"watch: starting, polling every {CFG['poll_seconds']}s for "
+        f"{CFG['device_label']} and the drop folders ({folders})")
     was_present = False
+    last_inbox_try = 0.0
     while True:
         try:
             dev = device_node()
             present = dev is not None
-            if present and not was_present:
+            attached = present and not was_present
+            if attached:
                 log(f"watch: {CFG['device_label']} attached at {dev}")
-                ingest_pass()
             elif was_present and not present:
                 log(f"watch: {CFG['device_label']} detached")
             was_present = present
+
+            dropped = inbox_candidates()
+            now = time.time()
+            if dropped and now - last_inbox_try > 20:
+                log(f"watch: {plural(len(dropped), 'audio file')} in the drop folders")
+                last_inbox_try = now
+                ingest_pass()
+            elif attached:
+                ingest_pass()
             if present:
                 time.sleep(5)
             else:
@@ -1997,6 +2234,13 @@ def cmd_status() -> None:
     print(f"  todo items added: {sum(len((r['todo_added'] or '').splitlines()) for r in rows)}")
     print(f"device: {device_node() or 'not attached'}")
     print(f"audio dir: {CFG['audio_dir']}")
+    for folder in CFG["inbox_dirs"]:
+        path = Path(folder)
+        waiting = [p.name for p in inbox_candidates() if p.parent == path]
+        print(f"drop folder: {folder} "
+              f"{'missing' if not path.is_dir() else plural(len(waiting), 'file') + ' waiting'}")
+        for name in waiting:
+            print(f"    {name}")
     print(f"vault: {Path(CFG['vault']) / CFG['transcripts_subdir']}")
 
 
@@ -2006,6 +2250,7 @@ def main() -> int:
     sub.add_parser("watch")
     sub.add_parser("ingest")
     sub.add_parser("copy")
+    sub.add_parser("inbox")
     sub.add_parser("delete")
     sub.add_parser("status")
     def add_redo_flags(parser):
@@ -2035,6 +2280,11 @@ def main() -> int:
         ingest_pass()
     elif args.cmd == "copy":
         copy_phase()
+    elif args.cmd == "inbox":
+        rows = inbox_phase()
+        print(f"{plural(len(rows), 'file')} picked up from the drop folders")
+        for row in rows:
+            print(f"  {row['name']}  {row['audio_path']}")
     elif args.cmd == "transcribe":
         transcribe_phase(redo_all=args.all, limit=args.limit, confirmed=args.yes)
     elif args.cmd == "summarize":

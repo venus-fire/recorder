@@ -50,6 +50,18 @@
 # todo_run_budget = 180      # seconds the agent may run
 # todo_timeout = 300         # seconds before the subprocess is killed
 
+# --- drop folders ----------------------------------------------------------
+# Anything dropped at the top level of one of these folders is ingested the same
+# way a recording from the card is, then removed from the folder. This is the
+# path for a phone, a laptop, or a browser download. Point one of them at a
+# Syncthing folder if a phone should be able to hand a recording over.
+# inbox_dirs = ["~/Recordings/inbox", "~/Documents/INBOX"]
+# inbox_suffixes = [".mp3", ".wav", ".m4a", ".mp4", ".aac", ".ogg", ".oga",
+#                   ".opus", ".flac", ".amr", ".3gp", ".wma", ".webm",
+#                   ".aif", ".aiff", ".caf"]
+# inbox_stable_seconds = 5.0      # a younger file may still be copying
+# inbox_parking_dir = "~/Recordings/parked"   # duplicates and copy failures
+
 # --- device handling -------------------------------------------------------
 # delete_from_device = true  # remove a recording once its transcript note exists
 # notify = true              # send a short message after an ingest
