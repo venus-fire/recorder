@@ -12,6 +12,7 @@ file is what an agent needs to operate the copy that is running here.
 | venv, on the uv-managed CPython 3.14 | `~/.local/share/recorder/venv`, see its `AGENTS.md` |
 | whisper model | `~/.local/share/recorder/models/whisper-large-v3-turbo` |
 | state | `~/.local/share/recorder/state.db`, one row per recording keyed by sha256 |
+| speaker models | `~/.local/share/recorder/models/speaker/`, segmentation + CAM++ embedding, 35MB |
 | staging | `~/.local/share/recorder/staging` |
 | log | `~/.local/share/recorder/recorder.log` |
 | settings | `~/.config/recorder/config.toml` |
@@ -57,6 +58,14 @@ stamps its own column in `state.db`, so re-plugging redoes only unfinished work.
    column width anywhere in the send path: the SimpleX client wraps for the screen,
    and pre-wrapping produced one bullet per fragment, which is not what a list is.
    `bullet_lines()` emits one emoji per item and nothing more.
+8. Diarization is a labelling convenience and never a dependency. `diarize_audio()`
+   returns `[]` on any fault, a missing model or an invalid config, and the note is
+   then written unlabelled. Keep that: a diarization bug must not cost a recording.
+   Labels are voice clusters, not identities, and `Speaker A` is not necessarily her.
+9. `diar_threshold` (0.85) and `diar_max_speakers` (4) were tuned on this box's
+   audio, where 0.5 turned one two-person call into six voices and a 15-minute room
+   lesson into fourteen. Where the speaker count is known, `diar_num_speakers` beats
+   both. Do not lower the threshold to "improve sensitivity".
 
 ## Secrets
 

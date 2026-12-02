@@ -19,6 +19,21 @@
 # language = ""              # "" = detect per file, or pin e.g. "en"
 # min_speech_seconds = 2.0   # below this the note is marked as no-speech
 
+# --- speaker diarization ---------------------------------------------------
+# Labels who is speaking, so a two-person call stops arriving as one stream.
+# Runs on CPU with sherpa-onnx onnx models, no GPU memory and no Hugging Face
+# token, about 12s per 4 minutes of audio. It only changes the note when the
+# file holds at least diar_min_speakers distinct voices, so a plain dictation
+# keeps its unlabelled format.
+# diarize = true
+# diar_segmentation_model = "~/.local/share/recorder/models/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
+# diar_embedding_model = "~/.local/share/recorder/models/speaker/campplus.onnx"
+# diar_num_speakers = -1     # -1 clusters on its own; a fixed count forces it
+# diar_threshold = 0.85    # higher = fewer clusters; 0.5 over-split phone audio
+# diar_max_speakers = 4    # ceiling after slivers are folded; raise for a group
+# diar_min_speakers = 2    # below this the note stays unlabelled
+# diar_threads = 4
+
 # --- who this is for -------------------------------------------------------
 # The vocab the transcriber should expect, and the name the action-item prompts
 # use. Both live here so the code itself carries no personal details.

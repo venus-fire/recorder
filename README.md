@@ -65,16 +65,27 @@ The folders are checked only at their top level. A subfolder is a place someone 
 mkdir -p ~/.local/share/recorder
 cp recorder.py ~/.local/share/recorder/
 
-# 2. A venv with the transcriber and the CUDA runtime
+# 2. A venv with the transcriber, the CUDA runtime and the diarizer
 python3.13 -m venv ~/.local/share/recorder/venv
 ~/.local/share/recorder/venv/bin/pip install \
-    faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12
+    faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12 sherpa-onnx
+# see venv/README.md before rebuilding an existing install: the venv belongs to a
+# specific brew python minor and its exact package set is locked in
+# requirements.lock.txt
 
 # 3. Pre-download the model, about 1.6 GB
 ~/.local/share/recorder/venv/bin/python -c "
 from huggingface_hub import snapshot_download
 snapshot_download('Systran/faster-whisper-large-v3-turbo',
     local_dir='$HOME/.local/share/recorder/models/whisper-large-v3-turbo')"
+
+# 3b. The diarization models, about 35 MB, no Hugging Face account needed
+mkdir -p ~/.local/share/recorder/models/speaker
+cd ~/.local/share/recorder/models/speaker
+curl -LO https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2
+tar xjf sherpa-onnx-pyannote-segmentation-3-0.tar.bz2
+curl -LO https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+mv 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx campplus.onnx
 
 # 4. The wrapper, which sets LD_LIBRARY_PATH before python starts
 cp examples/recorder ~/.local/bin/recorder
@@ -117,14 +128,14 @@ All settings live in `DEFAULTS` at the top of `recorder.py`. `~/.config/recorder
 recorder watch                  # long-running watcher, what the service runs
 recorder ingest                 # one full pass, now
 recorder copy                   # one phase at a time
-recorder transcribe [--all --yes [--limit N]]
+recorder transcribe [--all --yes [--limit N]] [--only STEM]
 recorder summarize [--all --yes [--limit N]]
 recorder todo [--all --yes [--limit N]] [--only STEM]
 recorder delete
 recorder status
 ```
 
-`--all` redoes everything rather than only the pending work, which is what you want after changing a prompt. It also makes one model call per recording, so it refuses to run unless `--yes` confirms the spend, and it prints what it would have cost. `--limit N` caps a redo at N recordings. `recorder todo --only 261016_0054` reprocesses a single recording by its filename stem.
+`--all` redoes everything rather than only the pending work, which is what you want after changing a prompt. It also makes one model call per recording, so it refuses to run unless `--yes` confirms the spend, and it prints what it would have cost. `--limit N` caps a redo at N recordings. `--only <stem>` reprocesses a single recording by its filename stem and implies a redo, so `recorder transcribe --only 261016_0054 --yes` relabels one conversation without touching the rest of the archive.
 
 The single-phase commands deliberately skip the lock that `ingest` takes, so do not run `summarize` by hand while the watcher is mid-pass: they write the same notes.
 
@@ -137,6 +148,8 @@ The card is unmounted here, before any GPU work, so the recorder is free to unpl
 **Transcribe.** Loads `faster-whisper` on CUDA, float16, beam 5, VAD off. The filter is the wrong tool here: silero scores the quiet far end of a phone call below its threshold and deletes it, which loses half a conversation, so speech is only measured with VAD, never filtered out of the audio. The transcript is written both to a verbatim note in the vault and into the database. A recording with no speech gets no note at all: the row carries that decision, and the audio stays in `~/Recordings`. The database copy is what the next phase reads, not the note, because an Obsidian autocorrect plugin rewrites notes underneath the pipeline and would race it.
 
 Each file is wrapped in its own error handler. One corrupt file records an error and the batch continues.
+
+**Speakers.** Whisper labels nobody, so the audio is also clustered by voice with `sherpa-onnx` on CPU, using pyannote's segmentation model and a 3D-Speaker embedding, in about 12 seconds per 4 minutes of audio and without touching the GPU or needing a Hugging Face token. A speaker change can land anywhere inside a whisper segment, so word timings are switched on when diarization is on and the segments are split at the boundaries. Consecutive turns from the same voice are joined, blips under a quarter second are folded into their neighbour, and the note gains `Speaker A:` / `Speaker B:` prefixes with a footer line saying the labels are voice clusters rather than names. A file with only one voice keeps the old unlabelled format, so a dictation does not grow a pointless prefix on every line, and any diarization failure logs and falls back to the unlabelled transcript rather than costing the recording.
 
 **Summarize.** Sends the transcript to a Fireworks model that returns a title, a description, a kind (`call`, `conversation`, `dictation`, `class`, `media`) and a body of up to five sections: Summary, Key points, Decisions, Action items, Open questions. A section with nothing in it is left out rather than filled with "None stated". The note is named from that title with the recording date prefixed, so the folder still sorts chronologically and a summary is findable by what it says rather than by a recorder stem. Any previous name for the same recording is pruned first, so a re-run does not strand orphans, and the raw note gets a `related:` back-link to the summary.
 
@@ -162,7 +175,9 @@ So I benchmarked six models on the same prompt and the same recording. `gpt-oss-
 
 **Whisper does not label speakers, and a wrong label is worse than no label.** A recording of a conversation arrives as one undifferentiated stream with `you` and `me` unattached. The summarizer initially read "you need to follow up on your appointment" and, having no labels to work with, asserted as fact that the speaker was talking to someone else. The action-item phase filters on who owns each item, so it trusted that label and silently dropped nine of ten items from one recording.
 
-The fix was to stop the summarizer asserting anything it cannot see. It now names the speaker when the recording says so, writes `unclear` when it cannot tell, and quotes the words that establish each owner, so a wrong call is visible instead of invisible. The extraction phase reads the verbatim transcript rather than the summary, and treats a second person saying "you need to" as talking to the subject. None of this recovers information the audio never had, which is why the real answer is a preamble naming who is speaking, and why speaker diarization is the honest upgrade path.
+The fix was to stop the summarizer asserting anything it cannot see. It now names the speaker when the recording says so, writes `unclear` when it cannot tell, and quotes the words that establish each owner, so a wrong call is visible instead of invisible. The extraction phase reads the verbatim transcript rather than the summary, and treats a second person saying "you need to" as talking to the subject. That fix alone never recovers information the audio did not have, which is why diarization now runs as part of transcription: the labels give the summarizer something real to attribute a quote to, and the prompt still forbids it from treating a label as a name or assuming which cluster is the subject. A preamble naming who is speaking is still the cheapest fix when it is available.
+
+The diarization settings were measured rather than copied. On a four-minute call between two people, the clustering threshold at 0.5 turned the file into six voices, because telephone audio compresses both ends into a similar band and the embedding scores drift; 0.7 gave two. Where the number of people is known, setting `diar_num_speakers` beats any threshold.
 
 **Delete last, and gate it twice.** The ordering is load-bearing. Unmount before transcribing so the recorder is free. Delete only after the note exists and the local copy re-hashes correctly, so a transcription failure can never cost the original recording. A pipeline that clears a card on a successful copy is one bug away from losing data permanently.
 
@@ -177,6 +192,7 @@ Measured on a 4GB laptop GPU and 7.5GB of RAM:
 | | |
 |---|---|
 | Transcription | RTF 0.015 to 0.05, so about 20 to 60x faster than realtime |
+| Diarization | about 0.05 RTF on CPU, 12s for 4 minutes, 0 GPU memory |
 | 3h08m of backlog | 4m46s |
 | Model peak memory | about 1.9GB |
 | Summarize, per recording | a few seconds |
@@ -186,7 +202,7 @@ The action-item phase is the only part that costs meaningfully per recording. Tr
 
 ## Limits
 
-- **No speaker diarization.** Two people on one recording are one stream of text. See the design note above.
+- **Speaker labels are clusters, not names.** Diarization knows how many voices there are and when each one speaks, not who they are, and it over-splits on poor audio unless `diar_num_speakers` is set. A preamble naming who is speaking is still better than any label.
 - **One recorder, one person.** The watcher polls for a single filesystem label, and the action-item prompts assume one subject.
 - **The action-item phase assumes a markdown task list** with `## ` sections and `- [ ]` checkboxes. The section names in the prompt and in `TODO_CATCHALL` are examples from my own list and are worth changing to match yours.
 - **Filenames drive the recording date.** `YYMMDD_NNNN` is the Olympus convention. A different recorder will need a different parser, and until then dates fall back to unknown.

@@ -108,6 +108,34 @@ DEFAULTS: dict = {
     "min_speech_seconds": 2.0,
     "log_max_bytes": 2_000_000,
 
+    # --- speaker diarization ---------------------------------------------------
+    # Whisper labels nothing, so a conversation arrived as one undifferentiated
+    # stream and the summarizer had to guess who said what. Diarization tags
+    # each turn with a speaker, which is what lets the raw note and the summary
+    # say who is who. It runs on CPU with onnx models from sherpa-onnx, about
+    # 12s for 4 minutes of audio, in int8 and using no GPU memory, so it does
+    # not compete with the transcriber.
+    "diarize": True,
+    "diar_segmentation_model": "~/.local/share/recorder/models/speaker/sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
+    "diar_embedding_model": "~/.local/share/recorder/models/speaker/campplus.onnx",
+    # -1 lets the clustering pick the number of voices. A fixed number is what
+    # a known two-person call wants when clustering over-splits, which it does
+    # on phone audio: threshold 0.5 turned one two-person call into six
+    # clusters.
+    "diar_num_speakers": -1,
+    "diar_threshold": 0.85,
+    # Hard ceiling on how many voices are written, after slivers are folded.
+    # Long room recordings drift badly: a 15-minute lesson came back as
+    # fourteen clusters for a room with two or three people in it. Raise this
+    # for a real group meeting, or set diar_num_speakers when the count is known.
+    "diar_max_speakers": 4,
+    # Below this many clusters the note keeps its unlabelled format, so a
+    # dictation does not gain a pointless "Speaker A:" on every line.
+    "diar_min_speakers": 2,
+    # Threads for the two onnx models. Kept low because whisper is decoding at
+    # the same time and this box has 12 cores but tight RAM.
+    "diar_threads": 4,
+
     # --- drop folders ----------------------------------------------------------
     # Any audio dropped at the top level of one of these folders is picked up by
     # the same pipeline as the recorder card: copied into audio_dir under a
@@ -194,7 +222,8 @@ def load_config() -> dict:
     if CONFIG_FILE.exists():
         with CONFIG_FILE.open("rb") as fh:
             cfg.update(tomllib.load(fh))
-    for key in ("audio_dir", "vault", "model", "fireworks_env_file", "inbox_parking_dir"):
+    for key in ("audio_dir", "vault", "model", "fireworks_env_file", "inbox_parking_dir",
+                "diar_segmentation_model", "diar_embedding_model"):
         cfg[key] = str(Path(os.path.expanduser(str(cfg[key]))))
     cfg["inbox_dirs"] = [str(Path(os.path.expanduser(str(d))))
                          for d in (cfg.get("inbox_dirs") or []) if str(d).strip()]
@@ -315,6 +344,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     transcribed_at TEXT,
     language      TEXT,
     speech_seconds REAL,
+    speakers      INTEGER,
     summary_path  TEXT,
     summarized_at TEXT,
     transcript    TEXT,
@@ -335,9 +365,10 @@ def db() -> sqlite3.Connection:
     conn.execute(SCHEMA)
     # Migrate older databases that predate a column.
     have = {row[1] for row in conn.execute("PRAGMA table_info(recordings)")}
-    for column in ("transcript", "todo_at", "todo_added", "no_speech_at", "source"):
+    for column in ("transcript", "todo_at", "todo_added", "no_speech_at", "source", "speakers"):
         if column not in have:
-            conn.execute(f"ALTER TABLE recordings ADD COLUMN {column} TEXT")
+            kind = "INTEGER" if column == "speakers" else "TEXT"
+            conn.execute(f"ALTER TABLE recordings ADD COLUMN {column} {kind}")
     return conn
 
 
@@ -768,26 +799,201 @@ def fmt_duration(seconds: float | None) -> str:
     return f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s"
 
 
-def paragraphs(segments: list[dict], min_gap: float = 1.2, max_len: int = 420) -> str:
-    out: list[tuple[float, str]] = []
+def prune_small_clusters(turns: list[dict], min_seconds: float = 2.0,
+                         min_share: float = 0.05, max_speakers: int = 0) -> list[dict]:
+    """Fold sliver clusters into their neighbours, and cap the count.
+
+    Clustering drift on telephone and room audio throws off extra clusters: a
+    cough, a distant voice, or the same person sounding different as they move.
+    On a 4-minute two-person call the threshold at 0.85 still produced a 1.9s
+    third cluster; on a 15-minute lesson it produced fourteen. A cluster holds
+    only when it carries both a minimum number of seconds and a minimum share
+    of the speech, and past `max_speakers` the smallest are folded too. Every
+    dropped turn is reassigned to the nearest surviving turn.
+    """
+    if not turns:
+        return turns
+    span: dict[int, float] = {}
+    for turn in turns:
+        span[turn["speaker"]] = span.get(turn["speaker"], 0.0) + max(0.0, turn["end"] - turn["start"])
+    total = sum(span.values())
+    keep = {spk for spk, dur in span.items()
+            if dur >= min_seconds and (total == 0 or dur / total >= min_share)}
+    if max_speakers and len(keep) > max_speakers:
+        ranked = sorted(keep, key=lambda spk: span[spk], reverse=True)
+        keep = set(ranked[:max_speakers])
+    if len(keep) < 2:
+        return turns
+    kept_turns = [t for t in turns if t["speaker"] in keep]
+    out = []
+    for turn in turns:
+        if turn["speaker"] in keep:
+            out.append(turn)
+            continue
+        mid = (turn["start"] + turn["end"]) / 2
+        nearest = min(kept_turns,
+                      key=lambda t: 0 if t["start"] <= mid <= t["end"]
+                      else min(abs(mid - t["start"]), abs(mid - t["end"])))
+        out.append({**turn, "speaker": nearest["speaker"]})
+    return out
+
+
+def diarize_audio(audio) -> list[dict]:
+    """Speaker turns for a decoded 16 kHz mono array.
+
+    Returns [{"start", "end", "speaker"}, ...] with integer speaker ids, or an
+    empty list when diarization is off, the models are missing, or anything
+    fails. A diarization fault must never cost a transcript: the caller keeps
+    the unlabelled body and the log says why.
+    """
+    if not CFG["diarize"]:
+        return []
+    seg_model = Path(CFG["diar_segmentation_model"])
+    emb_model = Path(CFG["diar_embedding_model"])
+    for path in (seg_model, emb_model):
+        if not path.is_file():
+            log(f"diarize: model missing at {path}, transcript stays unlabelled")
+            return []
+    try:
+        import sherpa_onnx
+
+        num_threads = int(CFG["diar_threads"])
+        cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+            segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+                pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
+                    model=str(seg_model)),
+                num_threads=num_threads,
+            ),
+            embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=str(emb_model), num_threads=max(1, num_threads // 2)),
+            clustering=sherpa_onnx.FastClusteringConfig(
+                num_clusters=int(CFG["diar_num_speakers"]),
+                threshold=float(CFG["diar_threshold"])),
+            min_duration_on=0.3,
+            min_duration_off=0.3,
+        )
+        if not cfg.validate():
+            log("diarize: invalid config, transcript stays unlabelled")
+            return []
+        started = time.time()
+        result = sherpa_onnx.OfflineSpeakerDiarization(cfg).process(audio)
+        turns = [{"start": s.start, "end": s.end, "speaker": s.speaker}
+                 for s in result.sort_by_start_time()]
+        turns = prune_small_clusters(turns, max_speakers=int(CFG["diar_max_speakers"]))
+        log(f"diarize: {len(turns)} turns, "
+            f"{len({t['speaker'] for t in turns})} voice(s) in "
+            f"{time.time() - started:.1f}s")
+        return turns
+    except Exception as exc:  # noqa: BLE001 - never break an ingest
+        log(f"diarize: failed: {exc}")
+        return []
+
+
+def speaker_at(moment: float, turns: list[dict]) -> int | None:
+    """The speaker whose turn covers `moment`, else the nearest turn."""
+    best = None
+    best_gap = None
+    for turn in turns:
+        if turn["start"] <= moment <= turn["end"]:
+            return turn["speaker"]
+        gap = min(abs(moment - turn["start"]), abs(moment - turn["end"]))
+        if best_gap is None or gap < best_gap:
+            best, best_gap = turn["speaker"], gap
+    return best
+
+
+def _smooth_words(words: list[dict], turns: list[dict], min_run: float = 0.25) -> list[dict]:
+    """Label words with a speaker, then fold blips shorter than `min_run`.
+
+    Diarization boundaries drift by a few hundred milliseconds, so a single
+    word on the wrong side of one produces a one-word speaker turn. Folding
+    those into their neighbours keeps the note readable without moving real
+    short interjections, which the segmenter already merged.
+    """
+    for word in words:
+        word["speaker"] = speaker_at((word["start"] + word["end"]) / 2, turns)
+    runs: list[dict] = []
+    for word in words:
+        if runs and runs[-1]["speaker"] == word["speaker"]:
+            runs[-1]["words"].append(word)
+        else:
+            runs.append({"speaker": word["speaker"], "words": [word]})
+    for i in range(1, len(runs) - 1):
+        run = runs[i]
+        span = run["words"][-1]["end"] - run["words"][0]["start"]
+        if span < min_run:
+            run["speaker"] = runs[i - 1]["speaker"]
+    return [word for run in runs for word in run["words"]]
+
+
+def split_by_speaker(segment, turns: list[dict]) -> list[dict]:
+    """One whisper segment into speaker-homogeneous pieces.
+
+    Whisper cuts on pauses, and speakers change mid-segment constantly, so the
+    words carry the boundaries rather than the segments. A segment that comes
+    back without word timings keeps its own span and takes the speaker of its
+    midpoint.
+    """
+    words = [{"start": w.start, "end": w.end, "text": w.word}
+             for w in (getattr(segment, "words", None) or [])]
+    if not words or not turns:
+        mid = (segment.start + segment.end) / 2
+        return [{"start": segment.start, "end": segment.end,
+                 "text": segment.text, "speaker": speaker_at(mid, turns)}]
+    words = _smooth_words(words, turns)
+    pieces: list[dict] = []
+    cur: list[dict] = []
+    for word in words:
+        if cur and word["speaker"] != cur[-1]["speaker"]:
+            pieces.append({"start": cur[0]["start"], "end": cur[-1]["end"],
+                           "text": "".join(w["text"] for w in cur).strip(),
+                           "speaker": cur[0]["speaker"]})
+            cur = []
+        cur.append(word)
+    if cur:
+        pieces.append({"start": cur[0]["start"], "end": cur[-1]["end"],
+                       "text": "".join(w["text"] for w in cur).strip(),
+                       "speaker": cur[0]["speaker"]})
+    return [p for p in pieces if p["text"]]
+
+
+def speaker_names(turns: list[dict]) -> dict[int, str]:
+    """Map diarization ids to A, B, C ... in order of first appearance."""
+    names: dict[int, str] = {}
+    for turn in sorted(turns, key=lambda t: t["start"]):
+        if turn["speaker"] not in names:
+            names[turn["speaker"]] = chr(ord("A") + len(names))
+    return names
+
+
+def paragraphs(segments: list[dict], min_gap: float = 1.2, max_len: int = 420,
+               labelled: bool = False) -> str:
+    out: list[tuple[float, str, str | None]] = []
     start = None
     last_end = 0.0
+    last_speaker = None
     cur: list[str] = []
     for seg in segments:
         text = seg["text"].strip()
         if not text:
             continue
+        speaker = seg.get("speaker")
         if start is None:
-            start, cur = seg["start"], [text]
-        elif (seg["start"] - last_end) > min_gap or sum(len(c) + 1 for c in cur) > max_len:
-            out.append((start, " ".join(cur)))
-            start, cur = seg["start"], [text]
+            start, cur, last_speaker = seg["start"], [text], speaker
+        elif (((seg["start"] - last_end) > min_gap
+               or sum(len(c) + 1 for c in cur) > max_len)
+              or (labelled and speaker != last_speaker)):
+            out.append((start, " ".join(cur), last_speaker))
+            start, cur, last_speaker = seg["start"], [text], speaker
         else:
             cur.append(text)
         last_end = seg["end"]
     if cur and start is not None:
-        out.append((start, " ".join(cur)))
-    return "\n\n".join(f"[{fmt_ts(t)}] {body}" for t, body in out)
+        out.append((start, " ".join(cur), last_speaker))
+    if labelled:
+        return "\n\n".join(f"[{fmt_ts(t)}] Speaker {spk}: {body}" for t, body, spk in out)
+    return "\n\n".join(f"[{fmt_ts(t)}] {body}" for t, body, _ in out)
+
 
 
 def measure_speech_seconds(audio) -> float | None:
@@ -810,22 +1016,39 @@ def measure_speech_seconds(audio) -> float | None:
 def transcribe_file(model, path: Path) -> dict:
     audio = decode_audio(path)
     duration = len(audio) / 16000
+    want_diar = bool(CFG["diarize"]) and duration >= 20
     kwargs = dict(
         beam_size=CFG["beam_size"],
         vad_filter=bool(CFG["vad"]),
         condition_on_previous_text=False,
-        word_timestamps=False,
+        # Word timings are what let a speaker change land anywhere inside a
+        # whisper segment instead of only on a pause. They are the diarization
+        # cost and nothing else wants them, so they follow that switch.
+        word_timestamps=want_diar,
     )
     if CFG["language"]:
         kwargs["language"] = CFG["language"]
     if CFG["initial_prompt"]:
         kwargs["initial_prompt"] = CFG["initial_prompt"]
     speech = measure_speech_seconds(audio)
+    turns = diarize_audio(audio) if want_diar else []
+    names = speaker_names(turns)
     segments, info = model.transcribe(audio, **kwargs)
-    segs = [{"start": s.start, "end": s.end, "text": s.text} for s in segments]
+    segs: list[dict] = []
+    for s in segments:
+        if turns:
+            for piece in split_by_speaker(s, turns):
+                raw = piece.get("speaker")
+                piece["speaker"] = names.get(raw) if raw is not None else None
+                segs.append(piece)
+        else:
+            segs.append({"start": s.start, "end": s.end, "text": s.text})
     return {
         "segments": segs,
         "duration": duration,
+        # How many voices the diarizer found, not how many are labelled: the
+        # note format only changes above diar_min_speakers.
+        "voices": len(names),
         # Speech seconds come from the VAD measurement, not from
         # info.duration_after_vad: with vad_filter off the latter is the whole
         # file, and the gap between speech and duration is what tells a
@@ -835,6 +1058,7 @@ def transcribe_file(model, path: Path) -> dict:
         "language_probability": info.language_probability,
         "model_speech_seconds": getattr(info, "duration_after_vad", None),
     }
+
 
 
 def frontmatter(**fields) -> str:
@@ -872,6 +1096,12 @@ def write_raw_note(row, result: dict, body: str) -> Path:
     speech = result["speech_seconds"] or 0.0
     total = result["duration"] or 0.0
     meta = f"> {dur} · recorded {recorded} · audio `{row['audio_path']}`"
+    voices = result.get("voices") or 0
+    if voices >= int(CFG["diar_min_speakers"]):
+        letters = ", ".join(chr(ord("A") + i) for i in range(voices))
+        meta += (f"\n>\n> _Speaker labels {letters} come from voice clustering, "
+                 f"not from names. The note says who is who only where the "
+                 f"recording itself does._")
     # Say when a file is mostly non-speech, so a 5-minute note that reads like
     # one line explains itself. With vad off the rest was still transcribed, so
     # the wording says what was measured rather than what was filtered.
@@ -893,6 +1123,7 @@ def write_raw_note(row, result: dict, body: str) -> Path:
             recorded=recorded,
             duration=dur,
             language=result["language"],
+            speakers=voices or None,
             resource=f"file://{row['audio_path']}",
             sources=[f"{row_source_label(row)} • {row['name']}"],
         ),
@@ -936,13 +1167,25 @@ def echoes_initial_prompt(body: str) -> bool:
 
 
 def transcribe_phase(redo_all: bool = False, limit: int | None = None,
-                     confirmed: bool = False) -> int:
+                     confirmed: bool = False, only: str | None = None) -> int:
     conn = db()
-    where = "audio_path IS NOT NULL" + ("" if redo_all else " AND transcribed_at IS NULL")
-    rows = conn.execute(f"SELECT * FROM recordings WHERE {where} ORDER BY name").fetchall()
-    if not rows:
-        log("transcribe: nothing pending")
-        return 0
+    if only:
+        # One recording by stem, for a targeted re-run. Implies redo: the point
+        # of naming a file is to reprocess it even though it is already done.
+        rows = conn.execute(
+            "SELECT * FROM recordings WHERE audio_path IS NOT NULL "
+            "AND (name LIKE ? OR name LIKE ?) ORDER BY name",
+            (f"{only}.%", f"{only}%")).fetchall()
+        if not rows:
+            log(f"transcribe: no recording matching {only!r}")
+            return 0
+        redo_all = True
+    else:
+        where = "audio_path IS NOT NULL" + ("" if redo_all else " AND transcribed_at IS NULL")
+        rows = conn.execute(f"SELECT * FROM recordings WHERE {where} ORDER BY name").fetchall()
+        if not rows:
+            log("transcribe: nothing pending")
+            return 0
     if limit:
         rows = rows[:limit]
     if redo_all and not confirmed:
@@ -970,7 +1213,9 @@ def transcribe_phase(redo_all: bool = False, limit: int | None = None,
         try:
             t0 = time.time()
             result = transcribe_file(model, path)
-            body = paragraphs(result["segments"])
+            labelled = (bool(result.get("voices")) and CFG["diarize"]
+                        and result["voices"] >= int(CFG["diar_min_speakers"]))
+            body = paragraphs(result["segments"], labelled=labelled)
             gated = (result["speech_seconds"] < CFG["min_speech_seconds"]
                      or not body or echoes_initial_prompt(body))
             if gated:
@@ -994,16 +1239,19 @@ def transcribe_phase(redo_all: bool = False, limit: int | None = None,
             note = write_raw_note(row, result, body)
             conn.execute(
                 """UPDATE recordings SET transcribed_at=?, note_path=?, duration=?,
-                   language=?, speech_seconds=?, transcript=?, no_speech_at=NULL, error=NULL
+                   language=?, speech_seconds=?, speakers=?, transcript=?,
+                   no_speech_at=NULL, error=NULL
                    WHERE sha256=?""",
                 (datetime.now().strftime("%Y-%m-%d %H:%M"), str(note), result["duration"],
-                 result["language"], result["speech_seconds"], body, row["sha256"]),
+                 result["language"], result["speech_seconds"], result.get("voices") or 0,
+                 body, row["sha256"]),
             )
             conn.commit()
             done += 1
             rtf = (time.time() - t0) / max(result["duration"], 0.001)
             log(f"transcribe: {row['name']} {fmt_duration(result['duration'])} "
-                f"lang={result['language']} rtf={rtf:.3f} -> {note.name}")
+                f"lang={result['language']} rtf={rtf:.3f} "
+                f"voices={result.get('voices') or 0} -> {note.name}")
         except Exception as exc:  # keep going; one bad file must not stop the batch
             conn.execute("UPDATE recordings SET error=? WHERE sha256=?", (str(exc)[:300], row["sha256"]))
             conn.commit()
@@ -1024,10 +1272,14 @@ Rules:
 - Treat medical, psychiatric and relationship content plainly and only as it appears.
 - Do not invent names, dates, amounts or decisions. If something is unclear, say so.
 - Write in the third person about the speaker as "she" unless the transcript says otherwise.
-- The recording is often a conversation between two or more people and the
-  transcript does NOT label who is speaking. Recordings often open with a
-  preamble saying who is talking or who the recording is for; when it does, use
-  it to fix the attribution.
+- The recording is often a conversation between two or more people. Some
+  transcripts label turns as "Speaker A:", "Speaker B:" and so on. Those labels
+  are clusters of voices, not names: never treat a label as a person's name, and
+  never assume A is her or that A spoke first in any meaningful sense. Use the
+  labels to attribute a quote to the right cluster, and use the content to work
+  out who each cluster is when the recording makes it clear.
+- Recordings often open with a preamble saying who is talking or who the
+  recording is for; when it does, use it to fix the attribution.
 - Never assert who said or owns something when the transcript does not make it
   clear. Write "the speaker is not identified" rather than guessing. A confident
   wrong "she told the other person" is worse than an admitted gap, because
@@ -1046,7 +1298,10 @@ KIND: <exactly one of: call, conversation, dictation, class, media>
 
 ## Summary
 <2-4 sentences. If more than one person speaks, say who is who when the
-recording makes it clear, and say the speakers are unidentified when it does not.>
+recording makes it clear, and say the speakers are unidentified when it does not.
+When the transcript carries Speaker A/B labels, name what each label is to the
+people in it if the content shows it, and keep that mapping consistent across
+the whole note.>
 
 ## Key points
 <ONLY what the summary above does not already say: exact dates, numbers,
@@ -2245,6 +2500,7 @@ def cmd_status() -> None:
         "summarized": sum(1 for r in rows if r["summarized_at"]),
         "action items pulled": sum(1 for r in rows if r["todo_at"]),
         "no speech, no note": sum(1 for r in rows if r["no_speech_at"]),
+        "multi-voice (labelled)": sum(1 for r in rows if (r["speakers"] or 0) >= 2),
         "cleared from device": sum(1 for r in rows if r["deleted_at"]),
         "errors": sum(1 for r in rows if r["error"]),
     }
@@ -2284,6 +2540,8 @@ def main() -> int:
 
     p_t = sub.add_parser("transcribe")
     add_redo_flags(p_t)
+    p_t.add_argument("--only", metavar="STEM",
+                     help="one recording stem, e.g. 261016_0054; implies a redo")
     p_s = sub.add_parser("summarize")
     add_redo_flags(p_s)
     p_todo = sub.add_parser("todo")
@@ -2307,7 +2565,8 @@ def main() -> int:
         for row in rows:
             print(f"  {row['name']}  {row['audio_path']}")
     elif args.cmd == "transcribe":
-        transcribe_phase(redo_all=args.all, limit=args.limit, confirmed=args.yes)
+        transcribe_phase(redo_all=args.all, limit=args.limit, confirmed=args.yes,
+                         only=args.only)
     elif args.cmd == "summarize":
         summarize_phase(redo_all=args.all, limit=args.limit, confirmed=args.yes)
     elif args.cmd == "todo":
