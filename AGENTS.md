@@ -90,3 +90,12 @@ and do not diagnose this as a missing device or a dead udisksd.
 `transcribe` needs `LD_LIBRARY_PATH` set before python starts, which is why the
 wrapper exists and why running `recorder.py` directly can fail where the wrapper
 works.
+
+`todo: api path failed: HTTPError: HTTP Error 404: Not Found` is the model id,
+not the network or the key. `accounts/fireworks/models/gpt-oss-120b` appears in
+`/v1/models` on this account and still answers 404 "Model not found,
+inaccessible, and/or not deployed". `config.toml` pins
+`todo_model = accounts/fireworks/routers/deepseek-flash-latest` instead, the same
+router the summariser uses. The phase does not retry a 404, so a recording
+reaches its summary and then silently gets no todo items; re-run with
+`recorder todo --only <stem>` after fixing the id.
