@@ -42,7 +42,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import tomllib
 import urllib.error
@@ -361,10 +360,23 @@ def device_node() -> Path | None:
     return None
 
 
+def system_env() -> dict:
+    """Environment for distro binaries that talk to system services.
+
+    The wrapper puts linuxbrew/lib on LD_LIBRARY_PATH so the GPU stack loads.
+    A distro binary that picks up Homebrew's glib cannot reach the system bus,
+    which shows up as "Error connecting to the udisks daemon: Could not
+    connect". Strip the path for anything that runs outside the venv.
+    """
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 def mountpoint(dev: Path) -> Path | None:
     out = subprocess.run(
         ["/usr/bin/findmnt", "-n", "-o", "TARGET", "--source", str(dev)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=system_env(),
     )
     target = out.stdout.strip().splitlines()
     return Path(target[0]) if target else None
@@ -372,7 +384,7 @@ def mountpoint(dev: Path) -> Path | None:
 
 def udev_settle(seconds: float = 1.5) -> None:
     subprocess.run(["/usr/bin/udevadm", "settle", "--timeout", str(int(seconds))],
-                   capture_output=True)
+                   capture_output=True, env=system_env())
 
 
 def mount_device(dev: Path, timeout: float = 20.0) -> Path | None:
@@ -382,7 +394,7 @@ def mount_device(dev: Path, timeout: float = 20.0) -> Path | None:
     udev_settle()
     for attempt in range(3):
         res = subprocess.run(["/usr/bin/udisksctl", "mount", "-b", str(dev)],
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, env=system_env())
         if res.returncode == 0 or "already mounted" in (res.stderr + res.stdout):
             break
         log(f"mount attempt {attempt + 1} failed: {(res.stderr or res.stdout).strip()}")
@@ -400,7 +412,7 @@ def unmount_device(dev: Path) -> bool:
     if not mountpoint(dev):
         return True
     res = subprocess.run(["/usr/bin/udisksctl", "unmount", "-b", str(dev)],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, env=system_env())
     ok = res.returncode == 0 or not mountpoint(dev)
     if not ok:
         log(f"unmount failed: {(res.stderr or res.stdout).strip()}")
@@ -1478,6 +1490,19 @@ insurance or a referral is the subject. Measured without this rule, a
 CareOregon verification item appeared in four runs out of four, on a call where
 the receptionist had already said he would verify it himself.
 
+The summary labels each action item with the person who owns it, in the form
+"<action> — the instructor; \"I'll probably send out a reminder to folks.\""
+When it names anyone other than her, that item is theirs and does not belong on
+her list, unless the transcript plainly shows she is the one acting. Another
+speaker saying "I'll ..." is a commitment by that person, not a task for her,
+even when it concerns her schedule or her class. Measured without this rule,
+"send a reminder email that there is no class Thursday and Friday" was added to
+her list from a recording where the instructor had said he would send it.
+
+For the same reason, an announcement she only needs to hear is not a task. A
+shortened week, a room change, an office closing: she has to know, not act, so
+nothing goes on the list unless the summary names a step that is hers.
+
 Keep each request as its own item. Two things she was asked to do are two items,
 not one line joined with "and": merging them loses the ability to tick them off
 separately.
@@ -1765,6 +1790,11 @@ her (a scheduler who will call, a surgeon who will check a record), or an errand
 two other people arrange between themselves. She wants what she has to do, not a
 transcript of everything said.
 
+Leave out another speaker's commitment. "I'll send out a reminder", "I'll have to
+schedule that", "I'll put it on the board" are that person's tasks, even when the
+subject is her class or her schedule. An announcement she only needs to hear, a
+short week or a room change, is not a task either: she has to know, not act.
+
 If the recording opens with a preamble naming who is speaking or who it is for,
 that settles the attribution: follow it.
 
@@ -2047,22 +2077,15 @@ def delete_phase() -> int:
 # notify
 # --------------------------------------------------------------------------
 
-def wrap(text: str, width: int = 30) -> str:
-    out = []
-    for para in text.split("\n"):
-        if not para.strip():
-            out.append("")
-        else:
-            out.extend(textwrap.wrap(para, width=width, break_long_words=False) or [""])
-    return "\n".join(out)
-
-
 def notify(message: str) -> None:
+    """Send the digest as written. No wrapping happens here: the client wraps for
+    the screen, and pre-wrapping at a column only produces stunted lines and
+    bullets split away from their text."""
     if not CFG["notify"]:
         return
     try:
         res = subprocess.run(
-            [str(CFG["hermes_bin"]), "send", "-t", CFG["notify_target"], wrap(message)],
+            [str(CFG["hermes_bin"]), "send", "-t", CFG["notify_target"], message],
             capture_output=True, text=True, timeout=90,
         )
         log(f"notify: exit={res.returncode} {(res.stderr or res.stdout).strip()[:200]}")
@@ -2081,23 +2104,21 @@ TODO_SECTIONS = ("other task files", "medical and disability", "money",
                  "general", "done")
 
 
-def bullet_lines(text: str, emoji: str = "🔹", width: int = 30) -> list[str]:
-    """One bullet per line, every wrapped line carrying the emoji.
+def bullet_lines(text: str, emoji: str = "🔹") -> list[str]:
+    """One bullet per item, and the emoji is the bullet.
 
-    The phone column is 30 wide, and a bullet whose text wraps loses its shape
-    and stops reading as a list. `wrap()` cannot fix that: it would break the
-    continuation onto an unmarked line, so the wrap happens here with the emoji
-    repeated on each line instead.
+    Earlier versions re-wrapped each item to a 30-column phone width and repeated
+    the emoji on every fragment, which turned one thought into four bullets and
+    made the message read as a ransom note. The client wraps; this does not.
     """
-    avail = max(10, width - len(emoji) - 2)
-    parts = textwrap.wrap(text, width=avail, break_long_words=False) or [""]
-    return [f"{emoji} {p}" for p in parts]
+    items = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    return [f"{emoji} {item}" for item in items]
 
 
 def digest_item(item: str) -> str:
     """Drop the "section: " prefix the agent reports, since the message already
-    groups the items under one header and the phone column is 30 wide. The
-    separator varies run to run, so accept the forms seen in practice."""
+    groups the items under one header. The separator varies run to run, so accept
+    the forms seen in practice."""
     for sep in (": ", " — ", " - ", " – "):
         head, found, rest = item.partition(sep)
         if found and head.strip().lower() in TODO_SECTIONS:
@@ -2106,8 +2127,8 @@ def digest_item(item: str) -> str:
 
 
 def build_digest(new_rows, todo_added: list[str], deleted: int) -> str:
-    """The SimpleX message for one ingest pass. Kept separate so it can be
-    rendered without sending, and because the phone column is only 30 wide."""
+    """The SimpleX message for one ingest pass, kept separate so it can be
+    rendered without being sent."""
     count = len(new_rows)
     if count:
         lines = [
