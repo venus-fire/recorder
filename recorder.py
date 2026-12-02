@@ -966,6 +966,29 @@ def speaker_names(turns: list[dict]) -> dict[int, str]:
     return names
 
 
+def render_labelled(out: list[tuple[float, str, str | None]],
+                    max_len: int = 700) -> str:
+    """Speaker turns as a readable block: a bold name line, then the text.
+
+    One [ts] prefix per dialogue turn rather than per paragraph is what makes a
+    15-minute conversation scannable: the eye lands on the speaker, and the
+    timestamps stop being the loudest thing on the page. A turn longer than
+    max_len starts a new block with its own name line and time instead of
+    becoming a wall of text.
+    """
+    blocks: list[str] = []
+    i = 0
+    while i < len(out):
+        ts, text, spk = out[i]
+        i += 1
+        while (i < len(out) and out[i][2] == spk
+               and len(text) + len(out[i][1]) + 1 <= max_len):
+            text = f"{text} {out[i][1]}"
+            i += 1
+        blocks.append(f"**Speaker {spk}** · {fmt_ts(ts)}\n\n{text}")
+    return "\n\n".join(blocks)
+
+
 def paragraphs(segments: list[dict], min_gap: float = 1.2, max_len: int = 420,
                labelled: bool = False) -> str:
     out: list[tuple[float, str, str | None]] = []
@@ -991,7 +1014,7 @@ def paragraphs(segments: list[dict], min_gap: float = 1.2, max_len: int = 420,
     if cur and start is not None:
         out.append((start, " ".join(cur), last_speaker))
     if labelled:
-        return "\n\n".join(f"[{fmt_ts(t)}] Speaker {spk}: {body}" for t, body, spk in out)
+        return render_labelled(out)
     return "\n\n".join(f"[{fmt_ts(t)}] {body}" for t, body, _ in out)
 
 
