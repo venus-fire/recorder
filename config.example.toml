@@ -33,6 +33,13 @@
 # diar_max_speakers = 4    # ceiling after slivers are folded; raise for a group
 # diar_min_speakers = 2    # below this the note stays unlabelled
 # diar_threads = 4
+# Long files are cut into windows because the segmenter holds the whole array at
+# once: 38 min peaks near 600 MB, two hours near 4 GB, which is enough to get the
+# process OOM-killed on a small machine. Every window is labelled on its own and
+# the voices are then merged by embedding similarity, so the labels survive the
+# joins. Raise this only on a host with memory to spare.
+# diar_chunk_seconds = 900
+# diar_merge_similarity = 0.78  # same voice across a join; lower merges voices
 
 # --- who this is for -------------------------------------------------------
 # The vocab the transcriber should expect, and the name the action-item prompts

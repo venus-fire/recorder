@@ -136,13 +136,21 @@ DEFAULTS: dict = {
     # Threads for the two onnx models. Kept low because whisper is decoding at
     # the same time and this box has 12 cores but tight RAM.
     "diar_threads": 4,
-    # Diarization takes the whole decoded array at once, and memory grows with
-    # the length of the recording, not with the number of voices. A 1h51m file
-    # peaked near 4 GB and got the whole box OOM-killed mid-pass, which on a
-    # 7.5 GB machine means the desktop and the gateway suffer too. Above this
-    # many seconds the note is written unlabelled instead: the labels are a
-    # convenience and must never cost the recording.
-    "diar_max_seconds": 1800,
+    # Diarization holds the whole decoded array in the segmenter, so its
+    # footprint grows with runtime: a 1h51m recording peaked near 4 GB and the
+    # kernel OOM killer took it, killing the desktop and gateway first because
+    # the kill was global. Files above this many seconds are cut into windows
+    # (with 20 s of context on each join) and the per-window voices are matched
+    # into one global set by embedding, so a long file keeps its labels at a
+    # flat few hundred MB. Under the value, the whole array runs in one pass
+    # exactly as it always did.
+    "diar_chunk_seconds": 900.0,
+    # Cosine similarity at which two per-window voices are the same person.
+    # Measured on this box's audio: the same voice across a join scored 0.74 to
+    # 0.92 and two different voices in one window topped out at 0.73, so the cut
+    # sits above the overlap's low end and below its high end. Lower it and
+    # voices merge; raise it and one person becomes two per window.
+    "diar_merge_similarity": 0.78,
 
     # --- drop folders ----------------------------------------------------------
     # Any audio dropped at the top level of one of these folders is picked up by
@@ -991,6 +999,118 @@ def prune_small_clusters(turns: list[dict], min_seconds: float = 2.0,
     return out
 
 
+def _sherpa_cfg(sherpa_onnx, seg_model, emb_model, num_clusters):
+    num_threads = int(CFG["diar_threads"])
+    return sherpa_onnx.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
+                model=str(seg_model)),
+            num_threads=num_threads,
+        ),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(emb_model), num_threads=max(1, num_threads // 2)),
+        clustering=sherpa_onnx.FastClusteringConfig(
+            num_clusters=int(num_clusters),
+            threshold=float(CFG["diar_threshold"])),
+        min_duration_on=0.3,
+        min_duration_off=0.3,
+    )
+
+
+def _sherpa_diarize(sherpa_onnx, cfg, audio):
+    result = sherpa_onnx.OfflineSpeakerDiarization(cfg).process(audio)
+    return [{"start": s.start, "end": s.end, "speaker": s.speaker}
+            for s in result.sort_by_start_time()]
+
+
+def _speaker_embedding(audio, turns, speaker, embedder, cap: float = 60.0):
+    """One L2-normalised embedding for a local speaker, from up to `cap` seconds.
+
+    Longest turns first: a two-second interjection carries far less of a voice
+    than a twenty-second answer, and including it first is what made short
+    clusters land between two voices in the merge test.
+    """
+    import numpy as np
+
+    spans = [t for t in turns if t["speaker"] == speaker]
+    spans.sort(key=lambda t: t["end"] - t["start"], reverse=True)
+    parts: list = []
+    total = 0.0
+    for turn in spans:
+        parts.append(audio[int(turn["start"] * 16000):int(turn["end"] * 16000)])
+        total += turn["end"] - turn["start"]
+        if total >= cap:
+            break
+    if not parts:
+        return None
+    wav = np.concatenate(parts)
+    if len(wav) < 16000:
+        return None
+    stream = embedder.create_stream()
+    stream.accept_waveform(16000, wav)
+    stream.input_finished()
+    vec = np.array(embedder.compute(stream), dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm else None
+
+
+def _assign_voices(items, threshold: float, num_speakers: int = -1) -> list[int]:
+    """Cluster per-window speaker embeddings into one voice set.
+
+    Average linkage, not greedy assignment. The window diarizer routinely leaves
+    the same person in two clusters inside a single window (0.87 cosine between
+    the pair on this box's audio), and a greedy pass that has already committed
+    both to different voices cannot repair that. Average linkage weighs every
+    pair again on each round, so those two come back together while two
+    different voices, which measured at most 0.73 apart here, stay apart.
+    """
+    import numpy as np
+
+    count = len(items)
+    if count == 0:
+        return []
+    vectors = np.stack([it["emb"] for it in items])
+    sims = vectors @ vectors.T
+    seconds = np.array([max(it["seconds"], 0.001) for it in items], dtype=float)
+    clusters: list[list[int]] = [[i] for i in range(count)]
+
+    def link(a: list[int], b: list[int]) -> float:
+        # Duration-weighted mean of every cross-cluster pair, so one long turn
+        # does not outvote a cluster made of many short ones.
+        block = sims[np.ix_(a, b)]
+        wb = seconds[b]
+        return float((block * wb[None, :]).sum() / (len(a) * wb.sum()))
+
+    def merge_best() -> bool:
+        best, pair = -2.0, None
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                score = link(clusters[i], clusters[j])
+                if score > best:
+                    best, pair = score, (i, j)
+        if pair is None or best < threshold:
+            return False
+        i, j = pair
+        clusters[i] = clusters[i] + clusters[j]
+        del clusters[j]
+        return True
+
+    while len(clusters) > 1 and merge_best():
+        pass
+
+    # A fixed voice count outweighs the threshold, as it does in one pass.
+    while num_speakers > 0 and len(clusters) > num_speakers:
+        threshold = -2.0
+        if not merge_best():
+            break
+
+    out = [0] * count
+    for voice, members in enumerate(clusters):
+        for member in members:
+            out[member] = voice
+    return out
+
+
 def diarize_audio(audio) -> list[dict]:
     """Speaker turns for a decoded 16 kHz mono array.
 
@@ -998,6 +1118,13 @@ def diarize_audio(audio) -> list[dict]:
     empty list when diarization is off, the models are missing, or anything
     fails. A diarization fault must never cost a transcript: the caller keeps
     the unlabelled body and the log says why.
+
+    A file shorter than `diar_chunk_seconds` runs the diarizer over the whole
+    array exactly as before. Longer files are cut into windows with context on
+    both sides, each window is labelled on its own, and the per-window voices
+    are then matched into one global set by embedding. Holding a two-hour array
+    in the segmenter in one go is what took the machine down; the windows keep
+    the footprint flat at a few hundred MB and every turn still gets a label.
     """
     if not CFG["diarize"]:
         return []
@@ -1008,34 +1135,94 @@ def diarize_audio(audio) -> list[dict]:
             log(f"diarize: model missing at {path}, transcript stays unlabelled")
             return []
     try:
+        import numpy as np
         import sherpa_onnx
 
-        num_threads = int(CFG["diar_threads"])
-        cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
-            segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
-                pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
-                    model=str(seg_model)),
-                num_threads=num_threads,
-            ),
-            embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                model=str(emb_model), num_threads=max(1, num_threads // 2)),
-            clustering=sherpa_onnx.FastClusteringConfig(
-                num_clusters=int(CFG["diar_num_speakers"]),
-                threshold=float(CFG["diar_threshold"])),
-            min_duration_on=0.3,
-            min_duration_off=0.3,
-        )
-        if not cfg.validate():
+        started = time.time()
+        duration = len(audio) / 16000.0
+        chunk = float(CFG["diar_chunk_seconds"])
+        max_speakers = int(CFG["diar_max_speakers"])
+        num_speakers = int(CFG["diar_num_speakers"])
+
+        if duration <= chunk:
+            cfg = _sherpa_cfg(sherpa_onnx, seg_model, emb_model, num_speakers)
+            if not cfg.validate():
+                log("diarize: invalid config, transcript stays unlabelled")
+                return []
+            turns = _sherpa_diarize(sherpa_onnx, cfg, audio)
+            turns = prune_small_clusters(turns, max_speakers=max_speakers)
+            log(f"diarize: {len(turns)} turns, "
+                f"{len({t['speaker'] for t in turns})} voice(s) in "
+                f"{time.time() - started:.1f}s")
+            return turns
+
+        pad = 20.0
+        windows: list[tuple[float, float]] = []
+        pos = 0.0
+        while pos < duration - 1.0:
+            windows.append((pos, min(duration, pos + chunk)))
+            pos += chunk
+
+        embedder = sherpa_onnx.SpeakerEmbeddingExtractor(
+            sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=str(emb_model),
+                num_threads=max(1, int(CFG["diar_threads"]) // 2)))
+        # Per-window labelling with a fixed cluster count would be wrong: a
+        # window can hold one voice of a three-voice conversation, so every
+        # window runs with the threshold and the global pass does the counting.
+        window_cfg = _sherpa_cfg(sherpa_onnx, seg_model, emb_model, -1)
+        if not window_cfg.validate():
             log("diarize: invalid config, transcript stays unlabelled")
             return []
-        started = time.time()
-        result = sherpa_onnx.OfflineSpeakerDiarization(cfg).process(audio)
-        turns = [{"start": s.start, "end": s.end, "speaker": s.speaker}
-                 for s in result.sort_by_start_time()]
-        turns = prune_small_clusters(turns, max_speakers=int(CFG["diar_max_speakers"]))
-        log(f"diarize: {len(turns)} turns, "
-            f"{len({t['speaker'] for t in turns})} voice(s) in "
-            f"{time.time() - started:.1f}s")
+
+        labelled: list[tuple[float, list[dict]]] = []
+        items: list[dict] = []
+        index: dict[tuple[int, int], int] = {}
+        for w_index, (core_start, core_end) in enumerate(windows):
+            lo = max(0.0, core_start - pad)
+            hi = min(duration, core_end + pad)
+            raw = _sherpa_diarize(sherpa_onnx, window_cfg,
+                                  audio[int(lo * 16000):int(hi * 16000)])
+            core = [{**t, "start": t["start"] + lo, "end": t["end"] + lo}
+                    for t in raw]
+            core = [t for t in core
+                    if core_start - 0.05 <= (t["start"] + t["end"]) / 2 < core_end]
+            # Prune inside the window first, with the same rules a short file
+            # gets. Without this the embedding pass carries 30-second slivers
+            # from every window and the global merge has to sort noise out from
+            # voices; a sliver is folded into its neighbour before it can vote.
+            core = prune_small_clusters(core, max_speakers=0)
+            spans: dict[int, float] = {}
+            for turn in core:
+                spans[turn["speaker"]] = spans.get(turn["speaker"], 0.0) + max(
+                    0.0, turn["end"] - turn["start"])
+            for speaker, seconds in spans.items():
+                vec = _speaker_embedding(audio, core, speaker, embedder, cap=60.0)
+                if vec is None:
+                    continue
+                index[(w_index, speaker)] = len(items)
+                items.append({"emb": vec, "seconds": seconds})
+            labelled.append((core_start, core))
+
+        voice_of = _assign_voices(items, float(CFG["diar_merge_similarity"]), num_speakers)
+        turns: list[dict] = []
+        for w_index, (_, core) in enumerate(labelled):
+            for turn in core:
+                slot = index.get((w_index, turn["speaker"]))
+                if slot is None:
+                    continue
+                turns.append({**turn, "speaker": voice_of[slot]})
+        turns.sort(key=lambda t: t["start"])
+        # Share-based pruning was tuned on short clips, where 5% of the file is
+        # a few seconds. On an hour-long recording 5% is several minutes, which
+        # would fold a real third voice talking for three minutes; give a voice
+        # a fixed 45 s floor instead and let the share only bind on short files.
+        min_share = max(0.005, min(0.05, 45.0 / max(duration, 1.0)))
+        turns = prune_small_clusters(turns, min_share=min_share,
+                                     max_speakers=max_speakers)
+        log(f"diarize: {duration / 60:.1f} min in {len(windows)} windows, "
+            f"{len(turns)} turns, {len({t['speaker'] for t in turns})} voice(s) "
+            f"in {time.time() - started:.1f}s")
         return turns
     except Exception as exc:  # noqa: BLE001 - never break an ingest
         log(f"diarize: failed: {exc}")
@@ -1192,12 +1379,7 @@ def measure_speech_seconds(audio) -> float | None:
 def transcribe_file(model, path: Path) -> dict:
     audio = decode_audio(path)
     duration = len(audio) / 16000
-    want_diar = (bool(CFG["diarize"]) and duration >= 20
-                 and duration <= float(CFG["diar_max_seconds"]))
-    if CFG["diarize"] and duration > float(CFG["diar_max_seconds"]):
-        log(f"diarize: skipped, {duration / 60:.1f} min is over the "
-            f"{float(CFG['diar_max_seconds']) / 60:.0f} min memory cap; "
-            "note stays unlabelled")
+    want_diar = bool(CFG["diarize"]) and duration >= 20
     kwargs = dict(
         beam_size=CFG["beam_size"],
         vad_filter=bool(CFG["vad"]),

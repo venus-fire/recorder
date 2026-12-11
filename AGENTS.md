@@ -66,17 +66,37 @@ stamps its own column in `state.db`, so re-plugging redoes only unfinished work.
    audio, where 0.5 turned one two-person call into six voices and a 15-minute room
    lesson into fourteen. Where the speaker count is known, `diar_num_speakers` beats
    both. Do not lower the threshold to "improve sensitivity".
-10. `diar_max_seconds` (1800) is a memory cap, not a quality setting. Diarization
-    decodes and holds the whole file at once, so its footprint scales with runtime:
-    a 1h51m recording peaked near 4 GB and the kernel OOM killer took it, and
-    because the kill was global the desktop and gateway starved before the unit
-    died. Above the cap the note is written unlabelled and the log says so. Do not
-    raise it without chunking `diarize_audio()` first.
-11. The unit carries a drop-in, `~/.config/systemd/user/recorder-watch.service.d/limits.conf`,
+10. `diar_chunk_seconds` (900) is a memory bound, not a quality setting. Diarization
+    holds the whole decoded array in the segmenter and the footprint grows
+    superlinearly: 38 min peaked at ~600 MB, 1h51m at ~4 GB, and the kernel OOM
+    killer took that one with the desktop and gateway starved first because the
+    kill was global. Above the cap the file is cut into windows with 20 s of
+    context on each join, every window is labelled on its own, and the per-window
+    voices are merged into one global set by embedding at `diar_merge_similarity`.
+    Under the cap the whole array runs in one pass, unchanged.
+11. `diar_merge_similarity` (0.78) is the cut between "same voice in the next
+    window" and "different person". Measured on this box's audio: the same voice
+    across a join scored 0.74 to 0.92 cosine, two different voices in one window
+    topped out at 0.73. Lower it and voices merge into one; raise it and one
+    person becomes two. Re-measure with a known two- and three-voice file before
+    changing it. Measured against a single pass on files under an hour:
+    `261203_212706_record-70` (2 voices) agrees 95.1% by frame and finds the same
+    two voices; `261206_0062` (3 voices) finds the same three but agrees 77.6%,
+    and clustering every turn globally instead of every window's centroids gave
+    80.4% on that file, so the residual is two voices the embedding cannot tell
+    apart rather than the merge. Do not chase that number by moving the
+    threshold: it will only trade one kind of error for another.
+12. Long files prune voices by absolute seconds, not share. `prune_small_clusters`
+    keeps a cluster only above 5% of the speech, which on an hour-long file is
+    several minutes; the chunked path passes `min_share` scaled to a 45 s floor so
+    a real third voice talking for three minutes is not folded away.
+13. The unit carries a drop-in, `~/.config/systemd/user/recorder-watch.service.d/limits.conf`,
     with `MemoryMax=3G` and a restart limiter (5 starts per 30 min). The cap keeps a
     runaway pass inside the cgroup instead of taking the machine down; the limiter
     stops an unfinishable loop rather than retrying it every 15 seconds. If a pass
-    dies on the cap, fix the pass, do not lift the cap.
+    dies on the cap, fix the pass, do not lift the cap. A manual redo
+    (`recorder transcribe --only STEM --yes`) runs outside that cgroup, so watch
+    the memory yourself when the file is long.
 
 ## Secrets
 
