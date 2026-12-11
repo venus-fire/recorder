@@ -72,6 +72,13 @@ DEFAULTS: dict = {
     # working; it is simply not used to cut the audio.
     "vad": False,
     "language": "",  # empty = auto-detect per file
+    # The recognizer is fed the file in slices of this many seconds. Memory is
+    # the reason: a 1h51m recording peaked at 4.2 GB for the process when the
+    # whole array went in at once, and 30 minutes of audio keeps the working
+    # set flat while every timestamp lands back on the file clock, so the note,
+    # the word labeller and the diarizer all agree. Raise it only on a host with
+    # memory to spare; short files take one slice either way.
+    "transcribe_chunk_seconds": 1800.0,
     # Vocab the transcriber should expect, so names and jargon come out right
     # instead of phonetically. Keep it to a sentence or two: it biases every
     # decode. On a nearly silent file whisper can echo this back as if it were
@@ -933,15 +940,45 @@ FFPROBE = str(CFG.get("ffprobe") or "") or shutil.which("ffprobe") or "ffprobe"
 
 
 def decode_audio(path: Path, rate: int = 16000):
+    """Decode to a 16 kHz mono float32 array with a bounded peak.
+
+    Reading ffmpeg's whole stdout through `capture_output` holds the file twice
+    (the captured bytes plus numpy's view on them), which is 850 MB for a
+    two-hour recording before the transcriber is even involved. The duration
+    from ffprobe sizes one buffer up front and the stream is copied into it in
+    1 MB blocks instead.
+    """
     import numpy as np
 
-    res = subprocess.run(
-        [FFMPEG, "-v", "error", "-i", str(path), "-f", "f32le", "-ac", "1", "-ar", str(rate), "-"],
-        capture_output=True,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {res.stderr.decode(errors='replace')[:300]}")
-    return np.frombuffer(res.stdout, dtype=np.float32)
+    command = [FFMPEG, "-v", "error", "-i", str(path), "-f", "f32le",
+               "-ac", "1", "-ar", str(rate), "-"]
+    duration = probe_duration(path)
+    buffer = None
+    if duration:
+        buffer = np.empty(int(duration * rate) + rate, dtype=np.float32)
+
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    parts: list = []
+    pos = 0
+    assert proc.stdout is not None
+    while True:
+        block = proc.stdout.read(1 << 20)
+        if not block:
+            break
+        chunk = np.frombuffer(block, dtype=np.float32)
+        if buffer is None:
+            parts.append(chunk.copy())
+            continue
+        if pos + len(chunk) > len(buffer):
+            buffer = np.concatenate([buffer, np.empty(len(chunk) + rate, np.float32)])
+        buffer[pos:pos + len(chunk)] = chunk
+        pos += len(chunk)
+    stderr = proc.stderr.read() if proc.stderr is not None else b""
+    if proc.wait() != 0:
+        raise RuntimeError(f"ffmpeg failed: {stderr.decode(errors='replace')[:300]}")
+    if buffer is not None:
+        return buffer[:pos]
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
 
 
 def fmt_ts(seconds: float) -> str:
@@ -1376,6 +1413,31 @@ def measure_speech_seconds(audio) -> float | None:
         return None
 
 
+class _ShiftedWord:
+    """A word whose times were moved onto the file clock."""
+    __slots__ = ("start", "end", "word")
+
+    def __init__(self, word, offset: float):
+        self.start = word.start + offset
+        self.end = word.end + offset
+        self.word = word.word
+
+
+class _ShiftedSegment:
+    """A whisper segment transcribed from a slice, on the file clock.
+
+    `split_by_speaker` only reads start, end, text and words, so shifting those
+    is enough to keep one code path for a whole file and a sliced one.
+    """
+    __slots__ = ("start", "end", "text", "words")
+
+    def __init__(self, segment, offset: float):
+        self.start = segment.start + offset
+        self.end = segment.end + offset
+        self.text = segment.text
+        self.words = [_ShiftedWord(w, offset) for w in (getattr(segment, "words", None) or [])]
+
+
 def transcribe_file(model, path: Path) -> dict:
     audio = decode_audio(path)
     duration = len(audio) / 16000
@@ -1396,16 +1458,38 @@ def transcribe_file(model, path: Path) -> dict:
     speech = measure_speech_seconds(audio)
     turns = diarize_audio(audio) if want_diar else []
     names = speaker_names(turns)
-    segments, info = model.transcribe(audio, **kwargs)
+    # Memory, not quality: a two-hour file pushed this process to 4 GB, most of
+    # it held by the recognizer while it walked the whole array. Slices keep the
+    # recognizer's working set flat; times are shifted back onto the file clock
+    # so the note, the word labeller and the diarizer all speak the same
+    # coordinates.
+    limit = float(CFG["transcribe_chunk_seconds"])
     segs: list[dict] = []
-    for s in segments:
-        if turns:
-            for piece in split_by_speaker(s, turns):
-                raw = piece.get("speaker")
-                piece["speaker"] = names.get(raw) if raw is not None else None
-                segs.append(piece)
-        else:
-            segs.append({"start": s.start, "end": s.end, "text": s.text})
+    info = None
+    offset = 0.0
+    while offset < duration:
+        end = min(duration, offset + limit)
+        piece = audio[int(offset * 16000):int(end * 16000)]
+        call = dict(kwargs)
+        if info is not None and not CFG["language"]:
+            # Detect once. Letting every slice re-detect its own language costs
+            # an encode pass each and can disagree at a musical boundary.
+            call["language"] = info.language
+        segments, this_info = model.transcribe(piece, **call)
+        if info is None:
+            info = this_info
+        for raw in segments:
+            s = _ShiftedSegment(raw, offset) if offset else raw
+            if turns:
+                for piece_out in split_by_speaker(s, turns):
+                    name = piece_out.get("speaker")
+                    piece_out["speaker"] = names.get(name) if name is not None else None
+                    segs.append(piece_out)
+            else:
+                segs.append({"start": s.start, "end": s.end, "text": s.text})
+        offset = end
+    if info is None:
+        raise RuntimeError("transcriber returned nothing")
     return {
         "segments": segs,
         "duration": duration,

@@ -95,8 +95,20 @@ stamps its own column in `state.db`, so re-plugging redoes only unfinished work.
     runaway pass inside the cgroup instead of taking the machine down; the limiter
     stops an unfinishable loop rather than retrying it every 15 seconds. If a pass
     dies on the cap, fix the pass, do not lift the cap. A manual redo
-    (`recorder transcribe --only STEM --yes`) runs outside that cgroup, so watch
-    the memory yourself when the file is long.
+    (`recorder transcribe --only STEM --yes`) runs outside that cgroup by default,
+    so run it inside one when the file is long:
+    `systemd-run --user --scope --property=MemoryMax=3G recorder transcribe --only STEM --yes`.
+    That is also the only honest way to prove a long file still fits.
+14. `transcribe_chunk_seconds` (1800) bounds the recognizer, not the diarizer. A
+    1h51m file fed in one call peaked at 4.2 GB for the whole process, which is a
+    kill loop under the 3 GB cap even with diarization windowed. Slices keep the
+    working set flat; timestamps are shifted back onto the file clock, the language
+    is detected once and reused, and files under the limit take a single slice whose
+    output is byte-identical to the old whole-array call.
+15. `decode_audio` sizes its buffer from `probe_duration` and copies ffmpeg's stream
+    in 1 MB blocks. Do not go back to `capture_output`: it holds the decoded file
+    twice (the captured bytes and the numpy view), which is 850 MB on a two-hour
+    recording before the transcriber is involved.
 
 ## Secrets
 

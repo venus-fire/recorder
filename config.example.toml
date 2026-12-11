@@ -16,6 +16,7 @@
 #                            # the quiet far end of a phone call and half the
 #                            # conversation with it. Speech is still measured
 #                            # with it for the no-speech gate.
+# transcribe_chunk_seconds = 1800  # recognizer slices; bounds memory, not quality
 # language = ""              # "" = detect per file, or pin e.g. "en"
 # min_speech_seconds = 2.0   # below this the note is marked as no-speech
 
