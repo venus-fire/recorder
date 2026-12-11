@@ -45,6 +45,7 @@ import tempfile
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -135,6 +136,13 @@ DEFAULTS: dict = {
     # Threads for the two onnx models. Kept low because whisper is decoding at
     # the same time and this box has 12 cores but tight RAM.
     "diar_threads": 4,
+    # Diarization takes the whole decoded array at once, and memory grows with
+    # the length of the recording, not with the number of voices. A 1h51m file
+    # peaked near 4 GB and got the whole box OOM-killed mid-pass, which on a
+    # 7.5 GB machine means the desktop and the gateway suffer too. Above this
+    # many seconds the note is written unlabelled instead: the labels are a
+    # convenience and must never cost the recording.
+    "diar_max_seconds": 1800,
 
     # --- drop folders ----------------------------------------------------------
     # Any audio dropped at the top level of one of these folders is picked up by
@@ -155,6 +163,20 @@ DEFAULTS: dict = {
     # A file whose mtime is younger than this is still being written (copy, sync,
     # browser download) and is left alone until the next pass.
     "inbox_stable_seconds": 5.0,
+    # A file arriving over Syncthing is written in chunks: its mtime can sit
+    # untouched for longer than inbox_stable_seconds between two chunks of one
+    # long recording, so an mtime gate alone lets the pipeline ingest a file
+    # that is still being transferred. Require the byte size to be unchanged
+    # for this long, measured across polls, before the file counts as settled.
+    # The timer resets on every size change, so a live capture that keeps
+    # growing never settles until it stops. Set 0 to disable the extra gate.
+    "inbox_settle_seconds": 45.0,
+    # A drop folder that Syncthing owns is asked directly whether a file has
+    # finished arriving, because size and mtime both lie about a live capture.
+    # The API key is read out of the running instance's config.xml.
+    "syncthing_api_url": "http://127.0.0.1:8384",
+    "syncthing_config_xml": "~/.var/app/com.github.zocker_160.SyncThingy/"
+                            ".local/state/syncthing/config.xml",
     # Where a duplicate (same bytes already ingested) or a file that failed the
     # copy three times is parked, outside every inbox so it cannot loop.
     "inbox_parking_dir": "~/Recordings/parked",
@@ -215,6 +237,108 @@ LOCK_FILE = BASE / "ingest.lock"
 STAGING = BASE / "staging"  # holdout for files mid-verify, same filesystem as audio_dir
 
 SKIP_DIRS = {"lost.dir", "system", "ol_manual", "system volume information"}
+
+# path -> (size, first time that size was seen). Poll state for the inbound gate
+# that keeps a Syncthing chunk stream from being mistaken for a finished file.
+_INBOX_SIZE_SEEN: dict[str, tuple[int, float]] = {}
+
+# folder path -> folder id, cached after the first successful query.
+_SYNCTHING_FOLDERS: dict[str, str] | None = None
+_SYNCTHING_KEY: str | None = None
+_SYNCTHING_WARNED = False
+
+
+def _syncthing_api_key() -> str | None:
+    """The API key from the running Syncthing instance's config.xml."""
+    global _SYNCTHING_KEY
+    if _SYNCTHING_KEY is not None:
+        return _SYNCTHING_KEY or None
+    path = Path(os.path.expanduser(str(CFG.get("syncthing_config_xml") or "")))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        _SYNCTHING_KEY = ""
+        return None
+    m = re.search(r"<apikey>([^<]+)</apikey>", text)
+    _SYNCTHING_KEY = m.group(1).strip() if m else ""
+    return _SYNCTHING_KEY or None
+
+
+def _syncthing_get(endpoint: str) -> dict | list | None:
+    key = _syncthing_api_key()
+    if not key:
+        return None
+    url = str(CFG.get("syncthing_api_url") or "http://127.0.0.1:8384").rstrip("/")
+    req = urllib.request.Request(url + endpoint, headers={"X-API-Key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def syncthing_folder_for(path: Path) -> str | None:
+    """Folder id of the Syncthing folder that owns this path, if any."""
+    global _SYNCTHING_FOLDERS
+    if _SYNCTHING_FOLDERS is None:
+        folders = _syncthing_get("/rest/config/folders")
+        if not isinstance(folders, list):
+            return None
+        _SYNCTHING_FOLDERS = {}
+        for f in folders:
+            p = str(f.get("path") or "")
+            if not p:
+                continue
+            for expanded in {p, os.path.expanduser(p)}:
+                try:
+                    _SYNCTHING_FOLDERS[str(Path(expanded).resolve())] = str(f.get("id"))
+                except OSError:
+                    continue
+    try:
+        resolved = str(path.resolve().parent)
+    except OSError:
+        return None
+    best = None
+    for root, fid in _SYNCTHING_FOLDERS.items():
+        if resolved == root or resolved.startswith(root + os.sep):
+            if best is None or len(root) > len(best[0]):
+                best = (root, fid)
+    return best[1] if best else None
+
+
+def syncthing_settled(path: Path) -> bool:
+    """True when Syncthing has finished writing this file locally.
+
+    A live recording is streamed in chunks, so size and mtime both lie: the file
+    can look still for a minute between two chunks. Syncthing knows the real
+    answer, so ask it. Any failure to reach the API returns True and leaves the
+    size gate in charge, so a stopped daemon cannot wedge the pipeline.
+    """
+    global _SYNCTHING_WARNED
+    folder = syncthing_folder_for(path)
+    if not folder:
+        return True
+    need = _syncthing_get(f"/rest/db/need?folder={urllib.parse.quote(folder)}&perpage=2000")
+    if not isinstance(need, dict):
+        if not _SYNCTHING_WARNED:
+            log("inbox: Syncthing API unreachable, falling back to the size gate")
+            _SYNCTHING_WARNED = True
+        return True
+    try:
+        root = path.resolve().parent
+        folder_root = None
+        for r, fid in (_SYNCTHING_FOLDERS or {}).items():
+            if fid == folder:
+                folder_root = Path(r)
+                break
+        rel = str(path.resolve().relative_to(folder_root)) if folder_root else path.name
+    except (OSError, ValueError):
+        rel = path.name
+    for bucket in ("progress", "queued", "rest"):
+        for item in need.get(bucket) or []:
+            if str(item.get("name")) == rel:
+                return False
+    return True
 
 
 def load_config() -> dict:
@@ -641,11 +765,16 @@ def inbox_candidates() -> list[Path]:
 
     Top level only: a subfolder is a place a human made on purpose, and a
     Syncthing archive folder must never be swept. Dotfiles are skipped, which
-    is what keeps a half-written Syncthing temp file from being hashed.
+    is what keeps a half-written Syncthing temp file from being hashed. A file
+    whose size is still moving across polls is skipped as well, because
+    Syncthing streams a live capture in chunks and the mtime can look settled
+    between two of them.
     """
     suffixes = tuple(s.lower() for s in CFG["inbox_suffixes"])
+    settle = float(CFG.get("inbox_settle_seconds") or 0)
     now = time.time()
     found: list[Path] = []
+    seen_now: set[str] = set()
     for raw in CFG["inbox_dirs"]:
         folder = Path(raw)
         if not folder.is_dir():
@@ -661,12 +790,25 @@ def inbox_candidates() -> list[Path]:
             if path.suffix.lower() not in suffixes:
                 continue
             try:
-                age = now - path.stat().st_mtime
+                st = path.stat()
             except OSError:
                 continue
-            if age < CFG["inbox_stable_seconds"]:
+            if now - st.st_mtime < CFG["inbox_stable_seconds"]:
+                continue
+            key = str(path)
+            seen_now.add(key)
+            if settle > 0:
+                prev = _INBOX_SIZE_SEEN.get(key)
+                if not prev or prev[0] != st.st_size:
+                    _INBOX_SIZE_SEEN[key] = (st.st_size, now)
+                    continue
+                if now - prev[1] < settle:
+                    continue
+            if not syncthing_settled(path):
                 continue
             found.append(path)
+    for key in [k for k in _INBOX_SIZE_SEEN if k not in seen_now]:
+        _INBOX_SIZE_SEEN.pop(key, None)
     return found
 
 
@@ -694,10 +836,15 @@ def inbox_phase() -> list[sqlite3.Row]:
     new_rows: list[sqlite3.Row] = []
 
     for src in inbox_candidates():
+        synced = syncthing_folder_for(src) is not None
         digest = sha256_of(src)
         if conn.execute("SELECT 1 FROM recordings WHERE sha256=?", (digest,)).fetchone():
             log(f"inbox: {src.name} is already ingested")
-            park(src, "duplicate")
+            # A Syncthing-owned file must not be moved or deleted: the change
+            # propagates back to the phone and the recorder reads it as a
+            # deletion, then re-creates the file and the whole thing loops.
+            if not synced:
+                park(src, "duplicate")
             continue
 
         when = recorded_datetime(src)
@@ -736,11 +883,17 @@ def inbox_phase() -> list[sqlite3.Row]:
         INBOX_ATTEMPTS.pop(str(src), None)
         # Nothing is left on a card to clear, so the row is already "deleted"
         # for the purposes of the delete phase and the unplug signal.
-        try:
-            src.unlink()
-        except OSError as exc:
-            log(f"inbox: ingested {src.name} -> {target} but could not remove "
-                f"the original: {exc}")
+        if synced:
+            # The file stays where Syncthing put it. Removing it here is seen as
+            # a deletion by every other device in the folder, including the phone
+            # that just recorded it, and the re-sync starts the ingest again.
+            log(f"inbox: {src.name} copied, left in the Syncthing folder")
+        else:
+            try:
+                src.unlink()
+            except OSError as exc:
+                log(f"inbox: ingested {src.name} -> {target} but could not remove "
+                    f"the original: {exc}")
         log(f"inbox: {src.name} -> {target} ({duration:.1f}s)" if duration
             else f"inbox: {src.name} -> {target}")
         new_rows.append(conn.execute(
@@ -1039,7 +1192,12 @@ def measure_speech_seconds(audio) -> float | None:
 def transcribe_file(model, path: Path) -> dict:
     audio = decode_audio(path)
     duration = len(audio) / 16000
-    want_diar = bool(CFG["diarize"]) and duration >= 20
+    want_diar = (bool(CFG["diarize"]) and duration >= 20
+                 and duration <= float(CFG["diar_max_seconds"]))
+    if CFG["diarize"] and duration > float(CFG["diar_max_seconds"]):
+        log(f"diarize: skipped, {duration / 60:.1f} min is over the "
+            f"{float(CFG['diar_max_seconds']) / 60:.0f} min memory cap; "
+            "note stays unlabelled")
     kwargs = dict(
         beam_size=CFG["beam_size"],
         vad_filter=bool(CFG["vad"]),

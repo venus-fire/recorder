@@ -66,6 +66,17 @@ stamps its own column in `state.db`, so re-plugging redoes only unfinished work.
    audio, where 0.5 turned one two-person call into six voices and a 15-minute room
    lesson into fourteen. Where the speaker count is known, `diar_num_speakers` beats
    both. Do not lower the threshold to "improve sensitivity".
+10. `diar_max_seconds` (1800) is a memory cap, not a quality setting. Diarization
+    decodes and holds the whole file at once, so its footprint scales with runtime:
+    a 1h51m recording peaked near 4 GB and the kernel OOM killer took it, and
+    because the kill was global the desktop and gateway starved before the unit
+    died. Above the cap the note is written unlabelled and the log says so. Do not
+    raise it without chunking `diarize_audio()` first.
+11. The unit carries a drop-in, `~/.config/systemd/user/recorder-watch.service.d/limits.conf`,
+    with `MemoryMax=3G` and a restart limiter (5 starts per 30 min). The cap keeps a
+    runaway pass inside the cgroup instead of taking the machine down; the limiter
+    stops an unfinishable loop rather than retrying it every 15 seconds. If a pass
+    dies on the cap, fix the pass, do not lift the cap.
 
 ## Secrets
 
@@ -108,3 +119,20 @@ inaccessible, and/or not deployed". `config.toml` pins
 router the summariser uses. The phase does not retry a 404, so a recording
 reaches its summary and then silently gets no todo items; re-run with
 `recorder todo --only <stem>` after fixing the id.
+
+A recording arriving over Syncthing can be ingested while it is still being
+written, and a live call is streamed in chunks, so neither mtime nor a short
+size window is trustworthy. A drop folder that Syncthing owns is now asked
+directly: `syncthing_settled()` reads the API key from the running instance's
+config.xml and rejects any file that still appears in `/rest/db/need`. If the
+API cannot be reached the pipeline logs it once and falls back to the size gate
+(`inbox_settle_seconds`, default 120 in her config) rather than wedging.
+
+Files inside a Syncthing folder are also copy-only now. The pipeline copies
+them into `~/Recordings` and leaves the original where it is, because deleting
+it propagates to every device in the folder, the phone's recorder reads that as
+a deletion, and the file comes straight back for another ingest. Dedupe by
+sha256 keeps the left-behind file from being ingested twice. One recording was
+transcribed three times this way before the gate existed; the symptom is several
+transcripts and summaries of one call at different lengths. Keep the longest,
+delete the rest, drop their state.db rows, and re-run the maintenance loop.
